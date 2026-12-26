@@ -1,0 +1,64 @@
+{
+  $schema: 'https://docs.renovatebot.com/renovate-schema.json',
+
+  // TWO DEPENDENCIES, ONE PR EACH.
+  //
+  // 1. UPSTREAM. The spec's `Version:` line follows fnc12/sqlite_orm's
+  //    GitHub releases (tags are `vX.Y`; extractVersion drops the v).
+  //    luka's renovate has a github.com token in its global hostRules, so
+  //    the lookup is authenticated. The PR changes only `Version:`, which is
+  //    the whole update: rpmautospec resets Release to 1 and turns the commit
+  //    subject into the %changelog entry, so no other line needs touching.
+  //
+  // 2. FEDORA, tracked by release through endoflife-date, not by docker tag,
+  //    for the reason ppgen/renovate.json5 records at length: the highest
+  //    numeric tag on a fedora registry can be rawhide. Only the matrix line
+  //    under NEWEST-TRACKED is matched, so the PR means "a new Fedora has
+  //    shipped" and is merged as an ADD (see prBodyNotes).
+  customManagers: [
+    {
+      customType: 'regex',
+      managerFilePatterns: ['/^sqlite_orm\\.spec$/'],
+      matchStrings: ['\\nVersion:\\s+(?<currentValue>[0-9][^\\s]*)\\n'],
+      depNameTemplate: 'fnc12/sqlite_orm',
+      datasourceTemplate: 'github-releases',
+      extractVersionTemplate: '^v(?<version>.+)$',
+    },
+    {
+      customType: 'regex',
+      managerFilePatterns: ['/^\\.forgejo/workflows/.+\\.ya?ml$/'],
+      matchStrings: [
+        'NEWEST-TRACKED[^\\n]*\\n(?:\\s*#[^\\n]*\\n)*\\s*- (?<currentValue>[0-9]+)\\s*\\n',
+      ],
+      depNameTemplate: 'fedora',
+      datasourceTemplate: 'endoflife-date',
+    },
+  ],
+
+  packageRules: [
+    {
+      description: 'sqlite_orm itself: link the release notes, never automerge.',
+      matchDepNames: ['fnc12/sqlite_orm'],
+      changelogUrl: 'https://github.com/fnc12/sqlite_orm/releases',
+      commitMessageTopic: 'sqlite_orm',
+      automerge: false,
+    },
+    {
+      description: 'Fedora is tracked via endoflife-date, not docker tags.',
+      matchDatasources: ['docker'],
+      matchPackageNames: ['fedora', 'registry.fedoraproject.org/fedora'],
+      enabled: false,
+    },
+    {
+      description: 'Let a new Fedora settle before migrating onto it.',
+      matchDatasources: ['endoflife-date'],
+      matchDepNames: ['fedora'],
+      minimumReleaseAge: '14 days',
+    },
+  ],
+
+  prBodyNotes: [
+    'Merging publishes signed RPMs to git.miku `rpms`. Pull requests build and test but stop before **Sign**.',
+    'For a Fedora PR: merge it as an ADD, not a replace. Keep the old matrix entry, add the new one beneath it, move the `NEWEST-TRACKED` comment down.',
+  ],
+}

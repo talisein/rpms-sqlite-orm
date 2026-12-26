@@ -1,0 +1,65 @@
+List the columns of sqlite_orm's built-in tables instead of reflecting them
+
+With -freflection, GCC 16 writes a compiled sqlite_orm module that it cannot
+read back: "failed to read compiled module cluster ...: Bad file data".
+Upstream says so in cmake/SqliteOrmModule.cmake and builds its module without
+reflection. The cause is the header's own instantiations of its reflection
+templates, for table_info, table_xinfo and generate_series. Without those,
+the module works with reflection, including make_table<T>() in its importers.
+
+The columns are those that reflection would find. A new column upstream needs
+adding here. Only the single header is changed, not the sources in dev/.
+
+--- a/include/sqlite_orm/sqlite_orm.h
++++ b/include/sqlite_orm/sqlite_orm.h
+@@ -17888,7 +17888,15 @@
+      *  The hidden columns 'arg' and 'schema' are mapped into each table definition.
+      */
+     inline auto using_pragma_table_info() {
+-        return make_reflected_virtual_table_definition<pragma_table_info_module_tag, table_info>();
++        return make_virtual_table_definition<pragma_table_info_module_tag>(
++            make_column("cid", &table_info::cid),
++            make_column("name", &table_info::name),
++            make_column("type", &table_info::type),
++            make_column("notnull", &table_info::notnull),
++            make_column("dflt_value", &table_info::dflt_value),
++            make_column("pk", &table_info::pk),
++            make_hidden_column("arg", &table_info::hidden::arg),
++            make_hidden_column("schema", &table_info::hidden::schema));
+     }
+ }
+ 
+@@ -17913,7 +17921,16 @@
+      *  The hidden columns 'arg' and 'schema' are mapped into each table definition.
+      */
+     inline auto using_pragma_table_xinfo() {
+-        return make_reflected_virtual_table_definition<pragma_table_xinfo_module_tag, table_xinfo>();
++        return make_virtual_table_definition<pragma_table_xinfo_module_tag>(
++            make_column("cid", &table_xinfo::cid),
++            make_column("name", &table_xinfo::name),
++            make_column("type", &table_xinfo::type),
++            make_column("notnull", &table_xinfo::notnull),
++            make_column("dflt_value", &table_xinfo::dflt_value),
++            make_column("pk", &table_xinfo::pk),
++            make_column("hidden", &table_xinfo::hidden),
++            make_hidden_column("arg", &table_xinfo::hidden::arg),
++            make_hidden_column("schema", &table_xinfo::hidden::schema));
+     }
+ }
+ 
+@@ -36205,15 +36222,11 @@
+      *  The hidden generate_series columns 'start', 'stop' and 'step' are mapped into each table definition.
+      */
+     inline auto using_generate_series() {
+-#ifdef SQLITE_ORM_CPP_REFLECTION_SUPPORTED
+-        return make_reflected_virtual_table_definition<generate_series_module_tag, generate_series>();
+-#else
+         return make_virtual_table_definition<generate_series_module_tag>(
+             make_column("value", &generate_series::value),
+             make_hidden_column("start", &generate_series::hidden::start),
+             make_hidden_column("stop", &generate_series::hidden::stop),
+             make_hidden_column("step", &generate_series::hidden::step));
+-#endif
+     }
+ }
+ 

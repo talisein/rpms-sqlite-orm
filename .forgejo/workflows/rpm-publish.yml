@@ -1,0 +1,306 @@
+name: Build, sign and publish RPMs
+
+# Builds sqlite_orm on luka's forgejo runner (label `meiko`), signs the
+# package with the talinet ed25519 key, and uploads it to the `rpms` owner of
+# forgejo's RPM registry. No copr.
+#
+# COPIED FROM rpms/uni-algo. Every comment carried over records a real failure
+# and should not be tidied away.
+on:
+  # ci/** builds and tests like a pull request does, for work that has to
+  # happen on the runner. Only main publishes.
+  push:
+    branches:
+      - main
+      - 'ci/**'
+    paths:
+      - 'sqlite_orm.spec'
+      - 'sqlite_orm.rpmlintrc'
+      - 'module-reflection.cpp'
+      - '*.patch'
+      - '.forgejo/workflows/rpm-publish.yml'
+
+  # PULL REQUESTS BUILD BUT DO NOT PUBLISH. Everything up to Sign runs; nothing
+  # from Sign down does. An rpm signed and uploaded from an unmerged branch
+  # would occupy a release number no commit accounts for.
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'sqlite_orm.spec'
+      - 'sqlite_orm.rpmlintrc'
+      - 'module-reflection.cpp'
+      - '*.patch'
+      - '.forgejo/workflows/rpm-publish.yml'
+
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  rpm:
+    runs-on: meiko
+    # ONE JOB PER FEDORA RELEASE THE FLEET RUNS: 45 only, as in rpms/ppgen.
+    #
+    # renovate.json5 tracks ONLY the line under NEWEST-TRACKED, through
+    # endoflife-date, and its PR rewrites that line. A new release is an ADD:
+    # keep the old entry, put the new one beneath it and move the marker.
+    #
+    # FULLY QUALIFIED IMAGE NAMES, and not Docker Hub's. rpms/talinet-config
+    # measured on 2026-08-21 that docker.io/library/fedora:45 IS rawhide
+    # (identical digest to :rawhide) while registry.fedoraproject.org ships a
+    # real branched 45. An unqualified `fedora:NN` resolves to docker.io on
+    # meiko's runner (mksystem/meiko/notes/ci-trust.md), so the digit would
+    # mean the wrong thing for the newest entry in this list.
+    strategy:
+      fail-fast: false
+      matrix:
+        fedora:
+          # NEWEST-TRACKED by renovate.json5; keep this marker on the last entry.
+          - 45
+    # WITHOUT this key, `runs-on: meiko` gets quay.io/buildah/stable:latest,
+    # which is container tooling rather than a plain Fedora.
+    container:
+      image: registry.fedoraproject.org/fedora:${{ matrix.fedora }}
+
+    env:
+      RPM_GROUP: f${{ matrix.fedora }}
+      SIGNING_FPR: 98BE6DDEE0CF0E00DE265D1956606F2664A7B11C
+
+    steps:
+      # No CA step. meiko's runner mounts the host trust bundle into every job
+      # container, so git.miku is already trusted -- and the mount makes the
+      # extracted store READ-ONLY, so an update-ca-trust here would not merely
+      # be redundant, it would exit 1 and kill the step.
+      # See mksystem/meiko/notes/ci-trust.md.
+      - name: Install tools
+        run: |
+          set -euo pipefail
+
+          # ca-certificates' %posttrans runs update-ca-trust, which cannot
+          # rename over that read-only bind mount and exits 1 -- and a failed
+          # %posttrans fails the WHOLE dnf transaction, not just that package.
+          # Excluding it globally covers every later dnf call in this job. For
+          # the same reason: never `dnf upgrade` here.
+          printf 'excludepkgs=ca-certificates\n' >> /etc/dnf/dnf.conf
+
+          dnf -y install --setopt=install_weak_deps=0 \
+            git-core curl gnupg2 dnf-plugins-core \
+            rpm-build rpm-sign rpmdevtools rpmlint glibc-langpack-en \
+            rpmautospec
+
+          # glibc-langpack-en is not decoration: without en_US.UTF-8 present,
+          # rpmlint's subshells emit "setlocale: LC_ALL: cannot change locale"
+          # and rpm reports it as a specfile-warning against OUR spec.
+
+      - name: Checkout
+        run: |
+          set -euo pipefail
+          # Full clone, not shallow: rpmautospec derives Release and
+          # %changelog from history, and a shallow clone would produce a
+          # different number without saying so.
+          # github.head_ref FIRST because it is set only on pull_request, where
+          # github.ref_name is the PR's synthetic merge ref and not a branch
+          # this clone can ask for by name.
+          git clone --branch "${{ github.head_ref || github.ref_name }}" \
+            "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@git.miku/${{ github.repository }}.git" .
+          git config --global --add safe.directory "$PWD"
+
+      - name: Fetch the source tarball
+        run: |
+          set -euo pipefail
+          rpmdev-setuptree
+          # %autorelease and %autochangelog are expanded HERE, from this
+          # clone's history, into the copy rpmbuild reads. Without
+          # rpmautospec, %autorelease falls back to 1 and every build of a
+          # version would collide in the registry.
+          rpmautospec process-distgit sqlite_orm.spec ~/rpmbuild/SPECS/sqlite_orm.spec
+          grep -m1 '^Release:' ~/rpmbuild/SPECS/sqlite_orm.spec
+          rpmspec -q --srpm --qf '%{VERSION}-%{RELEASE}\n' ~/rpmbuild/SPECS/sqlite_orm.spec
+          # spectool reads Source from the spec, so the URL lives in exactly
+          # one place.
+          spectool -g -C ~/rpmbuild/SOURCES ~/rpmbuild/SPECS/sqlite_orm.spec
+          # spectool only downloads; these sources are files in this repo.
+          cp module-reflection.cpp ./*.patch ~/rpmbuild/SOURCES/
+          ls -l ~/rpmbuild/SOURCES/
+
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          # rpmbuild CHECKS BuildRequires but never installs them.
+          dnf -y builddep ~/rpmbuild/SPECS/sqlite_orm.spec
+
+      - name: Build RPMs
+        run: |
+          set -euo pipefail
+          # Release came from rpmautospec in the previous step: 1 for the
+          # commit that changed Version, +1 for each commit after it.
+          rpmbuild -ba ~/rpmbuild/SPECS/sqlite_orm.spec
+          find ~/rpmbuild/RPMS ~/rpmbuild/SRPMS -name '*.rpm' -printf '%P\n'
+
+      # Builds and runs a program the way a consumer would: with pkg-config,
+      # with CMake, and by compiling the packaged module interface with
+      # reflection on, which is how songbot uses it.
+      - name: Check a program builds against the installed package
+        run: |
+          set -euo pipefail
+          dnf -y install --setopt=install_weak_deps=0 gcc-c++ cmake pkgconf \
+            ~/rpmbuild/RPMS/noarch/sqlite_orm-devel-[0-9]*.rpm
+          test "$(pkg-config --modversion sqlite_orm)" = "$(rpm -q --qf '%{VERSION}' sqlite_orm-devel)"
+          src=$PWD
+          mkdir -p /tmp/demo; cd /tmp/demo
+          cat > main.cpp <<'EOF'
+          #include <sqlite_orm/sqlite_orm.h>
+          struct row { int id; std::string text; };
+          int main() {
+              using namespace sqlite_orm;
+              auto db = make_storage("", make_table("row", make_column("id", &row::id, primary_key()), make_column("text", &row::text)));
+              db.sync_schema();
+              db.replace(row{39, "miku"});
+              return db.get<row>(39).text == "miku" ? 0 : 1;
+          }
+          EOF
+          cat > CMakeLists.txt <<'EOF'
+          cmake_minimum_required(VERSION 3.16)
+          project(demo CXX)
+          find_package(SqliteOrm CONFIG REQUIRED)
+          add_executable(demo-cmake main.cpp)
+          target_link_libraries(demo-cmake PRIVATE sqlite_orm::sqlite_orm)
+          target_compile_features(demo-cmake PRIVATE cxx_std_20)
+          EOF
+          flags="$(pkg-config --cflags sqlite_orm)"; libs="$(pkg-config --libs sqlite_orm)"
+          g++ -std=c++20 main.cpp -o demo-pkgconf $flags $libs
+          cmake -B build && cmake --build build
+          module="$(pkg-config --variable=moduledir sqlite_orm)/sqlite_orm.cxx"
+          g++ -std=c++26 -freflection -fmodules $flags --compile-std-module -c -x c++ "$module" -o module.o
+          g++ -std=c++26 -freflection -fmodules $flags "$src/module-reflection.cpp" module.o -o demo-module $libs -lstdc++exp
+          for exe in ./demo-pkgconf build/demo-cmake ./demo-module; do "$exe"; echo "$exe: ok"; done
+
+      - name: Sign
+        if: github.ref_name == 'main' && github.event_name != 'pull_request'
+        run: |
+          set -euo pipefail
+          # forgejo signs repository METADATA with its own per-owner key and
+          # NEVER signs packages. Without this every rpm reads
+          # `Signature : (none)` and gpgcheck=1 fails the client transaction.
+          export GNUPGHOME=/tmp/gnupg
+          mkdir -p "$GNUPGHOME"; chmod 700 "$GNUPGHOME"
+          printf '%s' "${{ secrets.RPM_GPG_PRIVATE_KEY }}" > /tmp/key.asc
+          printf '%s' "${{ secrets.RPM_GPG_PASSPHRASE }}" > /tmp/pass
+          chmod 600 /tmp/key.asc /tmp/pass
+          gpg --batch --quiet --import /tmp/key.asc
+
+          for f in ~/rpmbuild/RPMS/*/*.rpm ~/rpmbuild/SRPMS/*.rpm; do
+            rpmsign --define "_gpg_name ${SIGNING_FPR}" \
+                    --define "_gpg_sign_cmd_extra_args --pinentry-mode loopback --passphrase-file /tmp/pass" \
+                    --addsign "$f"
+          done
+          rm -f /tmp/key.asc /tmp/pass
+
+      - name: Verify the signatures
+        if: github.ref_name == 'main' && github.event_name != 'pull_request'
+        run: |
+          set -euo pipefail
+          # rpmkeys --checksig against a keyring holding only our public key.
+          # Do NOT check %{SIGPGP:pgpsig} instead -- it reads "(none)" on a
+          # correctly signed package because the signature lives in the header
+          # tag, so that check would call every good package unsigned.
+          printf '%s' "${{ secrets.RPM_GPG_PUBLIC_KEY }}" > /tmp/pub.asc
+          rpmkeys --dbpath /tmp/verifydb --import /tmp/pub.asc
+          bad=0
+          for f in ~/rpmbuild/RPMS/*/*.rpm ~/rpmbuild/SRPMS/*.rpm; do
+            sig=$(rpmkeys --dbpath /tmp/verifydb --checksig "$f")
+            if grep -q "digests signatures OK" <<<"$sig"; then
+              echo "signed: $(basename "$f")"
+            else
+              echo "::error::signature check failed for $(basename "$f")"
+              echo "$sig"
+              bad=$((bad + 1))
+            fi
+          done
+          [ "$bad" -eq 0 ]
+
+      - name: Upload to the rpms registry
+        if: github.ref_name == 'main' && github.event_name != 'pull_request'
+        run: |
+          set -euo pipefail
+          # github.repository_owner is `rpms`, so no owner is hardcoded -- which
+          # is also why this repo lives under that owner rather than talisein:
+          # forgejo can only link a package to a repo within the package's own
+          # owner.
+          url="${{ github.server_url }}/api/packages/${{ github.repository_owner }}/rpm/${RPM_GROUP}/upload"
+          n=0
+          # BINARY RPMS ONLY. The registry files a .src.rpm as a binary of its
+          # build arch: magic_enum-0.9.8-1.fc44.src.rpm became a fake
+          # magic_enum.x86_64 "providing" magic_enum-devel, and rpms/blobify's
+          # builddep installed it instead of the real one (2026-09-29). Where
+          # the SRPM shares the binary's name, as in idrac-tools, it gets a
+          # 409 and is only hidden.
+          for f in ~/rpmbuild/RPMS/*/*.rpm; do
+            code=$(curl -sS -o /tmp/up.out -w '%{http_code}' --max-time 900 \
+                     --user "${{ github.actor }}:${{ secrets.PACKAGEPUSH }}" \
+                     --upload-file "$f" "$url")
+            case "$code" in
+              201) echo "uploaded: $(basename "$f")"; n=$((n + 1)) ;;
+              409) echo "already present: $(basename "$f")" ;;
+              401|403)
+                echo "::error::HTTP $code uploading $(basename "$f")."
+                echo "actor: ${{ github.actor }}  target owner: ${{ github.repository_owner }}"
+                echo "Secrets do NOT inherit across owners: PACKAGEPUSH must exist"
+                echo "as an ORG secret on ${{ github.repository_owner }}, not on a user."
+                cat /tmp/up.out; exit 1 ;;
+              *)   echo "::error::HTTP $code uploading $(basename "$f")"; cat /tmp/up.out; exit 1 ;;
+            esac
+          done
+          echo "$n new package(s) uploaded."
+          # A publish that published nothing is a failure, not a warning: it
+          # means the registry is still serving an older build under the same
+          # release, and the job would otherwise go green having changed nothing.
+          if [ "$n" -eq 0 ]; then
+            echo "::error::No new packages uploaded -- the release number did not move."
+            exit 1
+          fi
+
+      # Asks for this exact build, as rpms/rtorrent does: a 200 on repomd.xml
+      # would only show that some repository exists.
+      - name: Confirm the repository serves this build
+        if: github.ref_name == 'main' && github.event_name != 'pull_request'
+        run: |
+          set -euo pipefail
+          want=$(rpm -q --qf '%{VERSION}-%{RELEASE}' sqlite_orm-devel)
+          got=$(dnf -q repoquery --refresh \
+            --repofrompath "ours,${{ github.server_url }}/api/packages/${{ github.repository_owner }}/rpm/${RPM_GROUP}" \
+            --setopt=ours.gpgcheck=0 --repo ours \
+            --qf '%{version}-%{release}\n' "sqlite_orm-devel-$want")
+          echo "want [$want] got [$got]"
+          grep -qxF "$want" <<<"$got"
+
+      - name: rpmlint
+        # Advisory. rpmlint errors on filters that go unused, so a filter for
+        # something since fixed would show here.
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          rpmlint -r sqlite_orm.rpmlintrc \
+            ~/rpmbuild/RPMS/*/*.rpm ~/rpmbuild/SRPMS/*.rpm
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### sqlite_orm"
+            echo
+            if [ "${{ github.ref_name == 'main' && github.event_name != 'pull_request' && job.status == 'success' }}" = true ]; then
+              echo "Published to \`${{ github.server_url }}/api/packages/${{ github.repository_owner }}/rpm/${RPM_GROUP}\`"
+            else
+              echo "Built, not published"
+            fi
+            echo
+            find ~/rpmbuild/RPMS ~/rpmbuild/SRPMS -name '*.rpm' -printf '- %f\n' 2>/dev/null || true
+          } >> "$GITHUB_STEP_SUMMARY"

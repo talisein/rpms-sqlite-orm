@@ -1,0 +1,10 @@
+# rpmlint 2.x reads <name>.rpmlintrc next to the spec. rpmlint errors on
+# unused filters, so a filter for something since fixed breaks the run.
+# Anything not listed is a real finding.
+
+# Signed with the talinet ed25519 key 98BE6DDEE0CF0E00DE265D1956606F2664A7B11C;
+# rpmlint has no keyring holding it. Fires only in CI, where signing happens.
+addFilter(r"E: unknown-key 56606f2664a7b11c")
+
+# Words in the Summary and description
+addFilter(r"E: spelling-error \('(structs?|cxx)'")

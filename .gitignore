@@ -1,0 +1,18 @@
+# Build products. Nothing here is ever committed: CI rebuilds from the spec
+# and the upstream tarball, and a tracked .rpm carries a release number, a
+# build host and a timestamp while saying nothing about which commit
+# produced it.
+*.rpm
+*.src.rpm
+*.tar.gz
+
+# rpmdev-setuptree output, if anyone builds in-tree
+/BUILD/
+/BUILDROOT/
+/RPMS/
+/SRPMS/
+/SOURCES/
+/SPECS/
+
+*~
+.#*
