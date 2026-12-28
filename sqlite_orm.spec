@@ -15,9 +15,12 @@ License:        AGPL-3.0-only
 URL:            https://github.com/fnc12/sqlite_orm
 Source0:        %{url}/archive/v%{version}/%{name}-%{version}.tar.gz
 Source1:        module-reflection.cpp
+Source2:        number-locale.cpp
 
 # Without it, GCC 16 cannot import the module when it is built with -freflection
 Patch:          gcc-module-reflection.patch
+# Numbers in SQL text followed the global locale: "PRAGMA busy_timeout = 5,000"
+Patch:          number-to-chars.patch
 
 BuildRequires:  cmake
 BuildRequires:  gcc-c++
@@ -44,8 +47,8 @@ sed -i 's/COMPATIBILITY SameMajorVersion/& ARCH_INDEPENDENT/' packaging/CMakeLis
 grep -q ARCH_INDEPENDENT packaging/CMakeLists.txt
 
 %build
-# Upstream's tests are left out: they take long to compile, and the patch does
-# not touch what they cover. The directory is not in lib64, for noarch.
+# Upstream's tests are left out: they take long to compile. %%check has a test
+# for each patch. The directory is not in lib64, for noarch.
 %cmake -DBUILD_TESTING:BOOL=OFF \
   -DSQLITE_ORM_INSTALL_CMAKEDIR:STRING=share/cmake/SqliteOrm
 %cmake_build
@@ -70,7 +73,11 @@ Cflags: -I${includedir}
 PC
 
 %check
-# The patch exists for this: import the module with reflection on
+# For number-to-chars.patch
+g++ -std=c++20 -I%{buildroot}%{_includedir} %{SOURCE2} -o number-locale -lsqlite3
+./number-locale
+
+# For gcc-module-reflection.patch: import the module with reflection on
 mkdir module-check && cd module-check
 flags="-std=c++26 -freflection -fmodules -O1 -I%{buildroot}%{_includedir}"
 g++ $flags --compile-std-module -c -x c++ %{buildroot}%{_datadir}/%{name}/%{name}.cxx -o %{name}.o

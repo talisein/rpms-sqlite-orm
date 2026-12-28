@@ -17,6 +17,7 @@ on:
       - 'sqlite_orm.spec'
       - 'sqlite_orm.rpmlintrc'
       - 'module-reflection.cpp'
+      - 'number-locale.cpp'
       - '*.patch'
       - '.forgejo/workflows/rpm-publish.yml'
 
@@ -30,6 +31,7 @@ on:
       - 'sqlite_orm.spec'
       - 'sqlite_orm.rpmlintrc'
       - 'module-reflection.cpp'
+      - 'number-locale.cpp'
       - '*.patch'
       - '.forgejo/workflows/rpm-publish.yml'
 
@@ -127,7 +129,7 @@ jobs:
           # one place.
           spectool -g -C ~/rpmbuild/SOURCES ~/rpmbuild/SPECS/sqlite_orm.spec
           # spectool only downloads; these sources are files in this repo.
-          cp module-reflection.cpp ./*.patch ~/rpmbuild/SOURCES/
+          cp module-reflection.cpp number-locale.cpp ./*.patch ~/rpmbuild/SOURCES/
           ls -l ~/rpmbuild/SOURCES/
 
       - name: Install build dependencies

@@ -1,0 +1,108 @@
+Write numbers as SQL text with std::to_chars instead of a stream
+
+A stream follows the global C++ locale. With en_US.UTF-8, busy_timeout(5000) is
+"PRAGMA busy_timeout = 5,000", a syntax error. Others are wrong without an error,
+and stay so in the file: CHECK (n IN (5000, 7)) becomes n IN (5,000, 7), and with
+de_DE.UTF-8, DEFAULT 5000 becomes 5.000, which is 5. Numbers in ordinary queries
+are bound, and not affected.
+
+A stream also writes only 6 digits of a floating-point number, in any locale.
+
+std::to_chars for floating point needs GCC 11, and upstream supports GCC 9, so
+this is not for upstream as it is. Only the single header is changed, not the
+sources in dev/. Applies after gcc-module-reflection.patch.
+
+--- a/include/sqlite_orm/sqlite_orm.h
++++ b/include/sqlite_orm/sqlite_orm.h
+@@ -19825,6 +19825,7 @@
+ // #include "../marshaling/field_printer.h"
+ 
+ #ifndef SQLITE_ORM_IMPORT_STD_MODULE
++#include <charconv>  //  std::to_chars
+ #include <memory>  //  std::shared_ptr, std::unique_ptr
+ #include <optional>  //  std::optional
+ #include <sstream>  //  std::ostringstream
+@@ -19856,6 +19857,21 @@
+ }
+ 
+ namespace sqlite_orm::internal {
++    /**
++     *  Purpose: write a number as SQL text.
++     *
++     *  Intention: unlike a stream, it does not follow the global locale, which may group digits or have a decimal
++     *  comma, and it writes as many digits of a floating-point number as it takes to read the same one back.
++     */
++    template<class T>
++    std::string number_to_string(T value) {
++        // longer than the shortest form of any number
++        char buffer[64];
++        // note: the promotion is for `bool`, which `std::to_chars` rejects
++        const auto result = std::to_chars(buffer, buffer + sizeof(buffer), +value);
++        return {buffer, result.ptr};
++    }
++
+     /*
+      *  Implementation note: the technique of indirect expression testing is because
+      *  of older compilers having problems with the detection of dependent templates [SQLITE_ORM_INTERNAL_BROKEN_ALIAS_TEMPLATE_DEPENDENT_EXPR_SFINAE].
+@@ -19874,9 +19890,7 @@
+     template<class T>
+     struct field_printer<T, internal::match_if<std::is_arithmetic, T>> {
+         SQLITE_ORM_STATIC_CALLOP std::string operator()(const T& t) SQLITE_ORM_OR_CONST_CALLOP {
+-            std::ostringstream ss;
+-            ss << t;
+-            return ss.str();
++            return internal::number_to_string(t);
+         }
+     };
+ 
+@@ -19886,9 +19900,7 @@
+     template<>
+     struct field_printer<unsigned char, void> {
+         SQLITE_ORM_STATIC_CALLOP std::string operator()(const unsigned char& t) SQLITE_ORM_OR_CONST_CALLOP {
+-            std::ostringstream ss;
+-            ss << +t;
+-            return ss.str();
++            return internal::number_to_string(t);
+         }
+     };
+ 
+@@ -19898,9 +19910,7 @@
+     template<>
+     struct field_printer<signed char, void> {
+         SQLITE_ORM_STATIC_CALLOP std::string operator()(const signed char& t) SQLITE_ORM_OR_CONST_CALLOP {
+-            std::ostringstream ss;
+-            ss << +t;
+-            return ss.str();
++            return internal::number_to_string(t);
+         }
+     };
+ 
+@@ -19910,9 +19920,7 @@
+     template<>
+     struct field_printer<char, void> {
+         SQLITE_ORM_STATIC_CALLOP std::string operator()(const char& t) SQLITE_ORM_OR_CONST_CALLOP {
+-            std::ostringstream ss;
+-            ss << +t;
+-            return ss.str();
++            return internal::number_to_string(t);
+         }
+     };
+ 
+@@ -27137,7 +27145,7 @@
+ 
+         std::vector<std::string> integrity_check(int n) {
+             std::ostringstream ss;
+-            ss << "integrity_check(" << n << ")";
++            ss << "integrity_check(" << number_to_string(n) << ")";
+             return this->get_pragma<std::vector<std::string>>(ss.str());
+         }
+ 
+@@ -27243,7 +27251,7 @@
+         template<class T>
+         void set_pragma(std::string_view name, const T& value, sqlite3* db = nullptr) {
+             std::ostringstream ss;
+-            ss << "PRAGMA " << name << " = " << value;
++            ss << "PRAGMA " << name << " = " << number_to_string(value);
+             this->set_pragma_impl(ss.str(), db);
+         }
+ 
